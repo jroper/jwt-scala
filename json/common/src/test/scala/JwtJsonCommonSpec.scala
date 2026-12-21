@@ -867,6 +867,116 @@ abstract class JwtJsonCommonSpec[J] extends munit.FunSuite with JsonCommonFixtur
     Seq("{}", """{"keys":{}}""", """{"keys":"x"}""", """{"keys":null}""", "[]")
       .foreach { json => intercept[JwtValidationException](defaultJwt.parseJwkSet(json)) }
   }
+  private val x509Options = JwkParseOptions.strict.withValidateX509Parameters(true)
+
+  private def x509Json(pair: KeyPair, extra: String): String =
+    Jwk.fromPublicKey(pair.getPublic).toJson.dropRight(1) + extra + "}"
+
+  private def b64(bytes: Array[Byte]): String = java.util.Base64.getEncoder.encodeToString(bytes)
+
+  private def digest(algorithm: String, bytes: Array[Byte]): String =
+    JwtBase64.encodeString(java.security.MessageDigest.getInstance(algorithm).digest(bytes))
+
+  test("should ignore the X.509 members unless asked to validate them") {
+    val pair = rsaPair()
+    val json = x509Json(pair, ""","x5u":"http://nope","x5c":["!"],"x5t":1""")
+    val jwk = defaultJwt.parseJwk(json)
+    assertEquals(jwk.x509Parameters, None)
+    assertEquals(defaultJwt.parseJwk(json, JwkParseOptions.lenient).x509Parameters, None)
+  }
+
+  test("should parseJwk and write the validated X.509 members of a key") {
+    val pair = rsaPair()
+    val (leaf, root) = x509Chain(pair)
+    val extra =
+      s""","x5u":"https://example.com/cert.pem","x5c":["${b64(leaf)}","${b64(root)}"],""" +
+        s""""x5t":"${digest("SHA-1", leaf)}","x5t#S256":"${digest("SHA-256", leaf)}""""
+    val jwk = defaultJwt.parseJwk(x509Json(pair, extra), x509Options)
+    val x509 = jwk.x509Parameters.get
+    assertEquals(x509.url, Some("https://example.com/cert.pem"))
+    assertEquals(
+      x509.certificateChain.map(_.map(c => b64(c.getEncoded))),
+      Some(List(b64(leaf), b64(root)))
+    )
+    assertEquals(x509.sha1Thumbprint, Some(digest("SHA-1", leaf)))
+    assertEquals(x509.sha256Thumbprint, Some(digest("SHA-256", leaf)))
+    assertEquals(jwk.toJson, x509Json(pair, extra))
+    assertEquals(defaultJwt.parseJwk(defaultJwt.formatJwk(jwk), x509Options), jwk)
+    assertEquals(
+      defaultJwt.parseJwkSet(defaultJwt.formatJwkSet(JwkSet(Seq(jwk))), x509Options).keys,
+      Seq(jwk)
+    )
+  }
+
+  test("should parseJwk the X.509 members of an EC key and of an OKP key") {
+    val ecKeys = ecPair()
+    val (leaf, _) = x509Chain(ecKeys)
+    val ecJson = x509Json(ecKeys, s""","x5c":["${b64(leaf)}"]""")
+    assertEquals(
+      defaultJwt
+        .parseJwk(ecJson, x509Options)
+        .x509Parameters
+        .flatMap(_.certificateChain)
+        .map(_.map(c => b64(c.getEncoded))),
+      Some(List(b64(leaf)))
+    )
+    val okp = defaultJwt.parseJwk(
+      s"""{"kty":"OKP","crv":"Ed25519","x":"$Ed25519X","x5t#S256":"${digest("SHA-256", leaf)}"}""",
+      x509Options
+    )
+    assertEquals(okp.x509Parameters.flatMap(_.sha256Thumbprint), Some(digest("SHA-256", leaf)))
+  }
+
+  test("should not parseJwk X.509 members that are not valid") {
+    val pair = rsaPair()
+    val (leaf, root) = x509Chain(pair)
+    val other = x509Chain(rsaPair())._1
+    def invalid(extra: String): String =
+      defaultJwt
+        .parseJwk(x509Json(pair, extra), JwkParseOptions.lenient.withValidateX509Parameters(true))
+        .asInstanceOf[InvalidJwk]
+        .errorMessage
+    def rejected(extra: String): Unit =
+      assert(intercept[Exception](defaultJwt.parseJwk(x509Json(pair, extra), x509Options)) != null)
+    assert(invalid(""","x5u":"http://example.com/c"""").contains("https"))
+    assert(invalid(""","x5u":"not a uri"""").contains("x5u"))
+    assert(invalid(""","x5c":[]""").contains("empty"))
+    assert(invalid(""","x5c":["***"]""").contains("base64"))
+    assert(invalid(s""","x5c":["${b64("junk".getBytes)}"]""").contains("certificate"))
+    assert(invalid(s""","x5c":["${b64(other)}"]""").contains("public key"))
+    assert(invalid(s""","x5c":["${b64(leaf)}","${b64(other)}"]""").contains("certified"))
+    assert(invalid(s""","x5c":["${b64(leaf)}"],"x5t":"${digest("SHA-1", root)}"""").contains("x5t"))
+    assert(
+      invalid(s""","x5c":["${b64(leaf)}"],"x5t#S256":"${digest("SHA-256", root)}"""")
+        .contains("x5t#S256")
+    )
+    assert(invalid(""","x5t":"AAAA"""").contains("20 bytes"))
+    assert(invalid(""","x5t#S256":"AAAA"""").contains("32 bytes"))
+    rejected(""","x5u":1""")
+    rejected(""","x5c":"abc"""")
+    rejected(""","x5t":"AAAA"""")
+  }
+
+  test("should not parseJwk X.509 members on a symmetric key when validating them") {
+    val json = s"""{"kty":"oct","k":"$OctK","x5t":"${digest("SHA-1", Array[Byte](1))}"}"""
+    assert(defaultJwt.parseJwk(json).isInstanceOf[OctetJwk])
+    val e = intercept[JwtValidationException](defaultJwt.parseJwk(json, x509Options))
+    assert(e.getMessage.contains("x5t"), e.getMessage)
+    intercept[JwtValidationException](
+      defaultJwt.parseJwk(s"""{"kty":"oct","k":"$OctK","x5c":[]}""", x509Options)
+    )
+  }
+
+  test("should replace the X.509 members of a key") {
+    val jwk = asymmetric(defaultJwt.parseJwk(x509Json(rsaPair(), "")))
+    val params =
+      X509Parameters.empty.withUrl(Some("https://example.com/c")).withSha1Thumbprint(None)
+    val updated = jwk.withX509Parameters(Some(params))
+    assertEquals(updated.x509Parameters, Some(params))
+    assertNotEquals(updated, jwk)
+    assert(updated.toJson.contains(""""x5u":"https://example.com/c""""))
+    assertEquals(updated.withX509Parameters(None), jwk)
+  }
 }
 
 object JwtJsonCommonSpec {
@@ -886,6 +996,34 @@ object JwtJsonCommonSpec {
   val AkpPub = "A" * 1750
   val AkpPriv = "A" * 43
   val AkpThumbprint = "2CJAHa1baogysYbpTDvpCwkYgjufJNrkcgQy0gi_2fU"
+
+  /** A certificate for the key pair, as DER, and the self-signed certificate of its issuer. */
+  def x509Chain(pair: KeyPair): (Array[Byte], Array[Byte]) = {
+    import org.bouncycastle.asn1.x500.X500Name
+    import org.bouncycastle.cert.jcajce.{JcaX509CertificateConverter, JcaX509v3CertificateBuilder}
+    import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+    val issuerPair = rsaPair()
+    val signer = new JcaContentSignerBuilder("SHA256withRSA").build(issuerPair.getPrivate)
+    val notBefore = new java.util.Date(System.currentTimeMillis() - 86400000L)
+    val notAfter = new java.util.Date(System.currentTimeMillis() + 86400000L)
+    def certificate(subject: String, issuer: String, key: java.security.PublicKey) =
+      new JcaX509CertificateConverter()
+        .getCertificate(
+          new JcaX509v3CertificateBuilder(
+            new X500Name(issuer),
+            java.math.BigInteger.valueOf(System.nanoTime()),
+            notBefore,
+            notAfter,
+            new X500Name(subject),
+            key
+          ).build(signer)
+        )
+        .getEncoded
+    (
+      certificate("CN=leaf", "CN=root", pair.getPublic),
+      certificate("CN=root", "CN=root", issuerPair.getPublic)
+    )
+  }
 
   private def rsaPair(): KeyPair = {
     val generator = KeyPairGenerator.getInstance("RSA")

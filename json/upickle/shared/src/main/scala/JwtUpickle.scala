@@ -22,14 +22,15 @@ trait JwtUpickleParser[H, C] extends JwtJsonCommon[ujson.Value, H, C] with JwtUp
     case _ => None
   }
 
-  protected def parseJwkLenient(json: String): Jwk = readJwk(parse(json))
+  protected def parseJwkLenient(json: String, options: JwkParseOptions): Jwk =
+    readJwk(parse(json), options)
 
-  protected def parseJwkSetLenient(json: String): JwkSet = {
+  protected def parseJwkSetLenient(json: String, options: JwkParseOptions): JwkSet = {
     val keys = parse(json).objOpt
       .flatMap(_.get("keys"))
       .flatMap(_.arrOpt)
       .getOrElse(throw new JwtValidationException("A JWK Set must have a [keys] array."))
-    JwtJsonCommon.readJwkSetKeys(keys)(readJwk)
+    JwtJsonCommon.readJwkSetKeys(keys)(readJwk(_, options))
   }
 
   private def jwkJson(jwk: Jwk, options: JwkFormatOptions): ujson.Obj = ujson.Obj.from(
@@ -49,12 +50,12 @@ trait JwtUpickleParser[H, C] extends JwtJsonCommon[ujson.Value, H, C] with JwtUp
   def formatJwkSet(keys: JwkSet, options: JwkFormatOptions): String =
     render(ujson.Obj("keys" -> ujson.Arr.from(keys.keys.map(jwkJson(_, options)))), options)
 
-  private def readJwk(json: ujson.Value): Jwk = json match {
-    case obj: ujson.Obj => readJwkObject(obj)
+  private def readJwk(json: ujson.Value, options: JwkParseOptions): Jwk = json match {
+    case obj: ujson.Obj => readJwkObject(obj, options)
     case _              => Jwk.notAnObject
   }
 
-  private def readJwkObject(json: ujson.Obj): Jwk = Jwk.fromMembers(
+  private def readJwkObject(json: ujson.Obj, options: JwkParseOptions): Jwk = Jwk.fromMembers(
     name =>
       json.value.get(name).map {
         case ujson.Str(value) => value
@@ -67,7 +68,8 @@ trait JwtUpickleParser[H, C] extends JwtJsonCommon[ujson.Value, H, C] with JwtUp
           if (strings.length == elements.length) strings.toList
           else throw new JwtNonStringException(name)
         case _ => throw new JwtNonStringException(name)
-      }
+      },
+    options.validateX509Parameters
   )
 }
 

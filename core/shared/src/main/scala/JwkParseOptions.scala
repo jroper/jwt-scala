@@ -8,7 +8,11 @@ package pdi.jwt
   * the starting point is a choice, and no constructor and no `apply`, so that options can be added
   * in the future without breaking existing code.
   */
-final class JwkParseOptions private (val rejectInvalid: Boolean, val rejectUnsupported: Boolean) {
+final class JwkParseOptions private (
+    val rejectInvalid: Boolean,
+    val rejectUnsupported: Boolean,
+    val validateX509Parameters: Boolean
+) {
 
   /** Whether parsing throws when it meets a key that is invalid.
     *
@@ -21,7 +25,7 @@ final class JwkParseOptions private (val rejectInvalid: Boolean, val rejectUnsup
     * a key is kept as an [[InvalidJwk]] that can not be used.
     */
   def withRejectInvalid(rejectInvalid: Boolean): JwkParseOptions =
-    new JwkParseOptions(rejectInvalid, rejectUnsupported)
+    new JwkParseOptions(rejectInvalid, rejectUnsupported, validateX509Parameters)
 
   /** Whether parsing throws when it meets a key that is not supported.
     *
@@ -30,18 +34,35 @@ final class JwkParseOptions private (val rejectInvalid: Boolean, val rejectUnsup
     * an [[UnsupportedJwk]] that can not be used.
     */
   def withRejectUnsupported(rejectUnsupported: Boolean): JwkParseOptions =
-    new JwkParseOptions(rejectInvalid, rejectUnsupported)
+    new JwkParseOptions(rejectInvalid, rejectUnsupported, validateX509Parameters)
+
+  /** Whether to read and validate the X.509 members `x5u`, `x5c`, `x5t` and `x5t#S256`, which is
+    * `false` by default. When `false`, they are ignored.
+    *
+    * When `true`, they are read into [[Jwk.x509Parameters]] of an asymmetric key. A member of the
+    * wrong type, or that is not valid, makes the key invalid, see [[withRejectInvalid]]: `x5u` must
+    * be an absolute `https` URL, `x5c` a non-empty array of standard base64 DER certificates each
+    * certified by the next, the first one holding the public key of the JWK, and `x5t` and
+    * `x5t#S256` the base64url SHA-1 and SHA-256 digests of that first certificate. Without `x5c`, a
+    * thumbprint can only be checked for its form. The validity period and the trust of the
+    * certificates are not checked, nor is `x5u` fetched. The members are not allowed on a symmetric
+    * key, which is then invalid.
+    */
+  def withValidateX509Parameters(validateX509Parameters: Boolean): JwkParseOptions =
+    new JwkParseOptions(rejectInvalid, rejectUnsupported, validateX509Parameters)
 
   override def equals(other: Any): Boolean = other match {
     case that: JwkParseOptions =>
-      rejectInvalid == that.rejectInvalid && rejectUnsupported == that.rejectUnsupported
+      rejectInvalid == that.rejectInvalid && rejectUnsupported == that.rejectUnsupported &&
+      validateX509Parameters == that.validateX509Parameters
     case _ => false
   }
 
-  override def hashCode(): Int = (rejectInvalid, rejectUnsupported).hashCode()
+  override def hashCode(): Int =
+    (rejectInvalid, rejectUnsupported, validateX509Parameters).hashCode()
 
   override def toString: String =
-    s"JwkParseOptions(rejectInvalid=$rejectInvalid, rejectUnsupported=$rejectUnsupported)"
+    s"JwkParseOptions(rejectInvalid=$rejectInvalid, rejectUnsupported=$rejectUnsupported, validateX509Parameters=$validateX509Parameters)"
 }
 
 object JwkParseOptions {
@@ -50,7 +71,11 @@ object JwkParseOptions {
     * uses when it is not given options.
     */
   val strict: JwkParseOptions =
-    new JwkParseOptions(rejectInvalid = true, rejectUnsupported = true)
+    new JwkParseOptions(
+      rejectInvalid = true,
+      rejectUnsupported = true,
+      validateX509Parameters = false
+    )
 
   /** Lenient: a key that is invalid or not supported is kept as an [[InvalidJwk]] or an
     * [[UnsupportedJwk]], which fails with the reason when it is selected to verify a token. This is
@@ -58,5 +83,9 @@ object JwkParseOptions {
     * ignore the keys that it can not use.
     */
   val lenient: JwkParseOptions =
-    new JwkParseOptions(rejectInvalid = false, rejectUnsupported = false)
+    new JwkParseOptions(
+      rejectInvalid = false,
+      rejectUnsupported = false,
+      validateX509Parameters = false
+    )
 }

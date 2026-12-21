@@ -19,9 +19,11 @@ trait JwtJson4sParser[H, C] extends JwtJson4sCommon[H, C] with JwtJson4sImplicit
 
   protected def stringify(value: JObject): String = compact(render(value))
 
-  protected def parseJwkLenient(json: String): Jwk = readJwk(jparse(json))
+  protected def parseJwkLenient(json: String, options: JwkParseOptions): Jwk =
+    readJwk(jparse(json), options)
 
-  protected def parseJwkSetLenient(json: String): JwkSet = readJwkSet(jparse(json))
+  protected def parseJwkSetLenient(json: String, options: JwkParseOptions): JwkSet =
+    readJwkSet(jparse(json), options)
 
   private def renderJwk(json: JObject, options: JwkFormatOptions): String =
     if (options.prettyPrint) pretty(render(json)) else compact(render(json))

@@ -23,13 +23,15 @@ trait JwtJsonParser[H, C] extends JwtJsonCommon[JsObject, H, C] with JwtJsonImpl
       case _                => throw new JwtNonStringException("alg")
     }
 
-  protected def parseJwkLenient(json: String): Jwk = readJwk(Json.parse(json))
+  protected def parseJwkLenient(json: String, options: JwkParseOptions): Jwk =
+    readJwk(Json.parse(json), options)
 
-  protected def parseJwkSetLenient(json: String): JwkSet = Json.parse(json) \ "keys" match {
-    case JsDefined(JsArray(keys)) =>
-      JwtJsonCommon.readJwkSetKeys(keys)(readJwk)
-    case _ => throw new JwtValidationException("A JWK Set must have a [keys] array.")
-  }
+  protected def parseJwkSetLenient(json: String, options: JwkParseOptions): JwkSet =
+    Json.parse(json) \ "keys" match {
+      case JsDefined(JsArray(keys)) =>
+        JwtJsonCommon.readJwkSetKeys(keys)(readJwk(_, options))
+      case _ => throw new JwtValidationException("A JWK Set must have a [keys] array.")
+    }
 
   private def jwkJson(jwk: Jwk, options: JwkFormatOptions): JsObject = JsObject(
     jwk.jsonMembers(options.includePrivate).map {
@@ -47,12 +49,12 @@ trait JwtJsonParser[H, C] extends JwtJsonCommon[JsObject, H, C] with JwtJsonImpl
   def formatJwkSet(keys: JwkSet, options: JwkFormatOptions): String =
     render(JsObject(Seq("keys" -> JsArray(keys.keys.map(jwkJson(_, options))))), options)
 
-  private def readJwk(json: JsValue): Jwk = json match {
-    case obj: JsObject => readJwkObject(obj)
+  private def readJwk(json: JsValue, options: JwkParseOptions): Jwk = json match {
+    case obj: JsObject => readJwkObject(obj, options)
     case _             => Jwk.notAnObject
   }
 
-  private def readJwkObject(json: JsObject): Jwk = Jwk.fromMembers(
+  private def readJwkObject(json: JsObject, options: JwkParseOptions): Jwk = Jwk.fromMembers(
     name =>
       json.value.get(name).map {
         case JsString(value) => value
@@ -65,7 +67,8 @@ trait JwtJsonParser[H, C] extends JwtJsonCommon[JsObject, H, C] with JwtJsonImpl
           if (strings.length == elements.length) strings.toList
           else throw new JwtNonStringException(name)
         case _ => throw new JwtNonStringException(name)
-      }
+      },
+    options.validateX509Parameters
   )
 
 }
