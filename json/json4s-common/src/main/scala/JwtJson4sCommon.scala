@@ -55,12 +55,12 @@ trait JwtJson4sCommon[H, C] extends JwtJsonCommon[JObject, H, C] {
       case _              => throw new JwtNonStringException(fieldName)
     }
 
-  protected def readJwk(json: JValue): Jwk = json match {
-    case obj: JObject => readJwkObject(obj)
+  protected def readJwk(json: JValue, options: JwkParseOptions): Jwk = json match {
+    case obj: JObject => readJwkObject(obj, options)
     case _            => Jwk.notAnObject
   }
 
-  protected def readJwkSet(json: JValue): JwkSet = {
+  protected def readJwkSet(json: JValue, options: JwkParseOptions): JwkSet = {
     val keys = json match {
       case JObject(fields) =>
         fields.reverse.collectFirst { case ("keys", value) => value }.collect { case JArray(keys) =>
@@ -72,7 +72,7 @@ trait JwtJson4sCommon[H, C] extends JwtJsonCommon[JObject, H, C] {
       keys
         .getOrElse(throw new JwtValidationException("A JWK Set must have a [keys] array."))
         .iterator
-    )(readJwk)
+    )(readJwk(_, options))
   }
 
   protected def jwkJson(jwk: Jwk, options: JwkFormatOptions): JObject = JObject(
@@ -93,7 +93,7 @@ trait JwtJson4sCommon[H, C] extends JwtJsonCommon[JObject, H, C] {
   private def lastMember(json: JObject, name: String): Option[JValue] =
     json.obj.reverseIterator.collectFirst { case (`name`, value) => value }
 
-  private def readJwkObject(json: JObject): Jwk = Jwk.fromMembers(
+  private def readJwkObject(json: JObject, options: JwkParseOptions): Jwk = Jwk.fromMembers(
     name =>
       lastMember(json, name).map {
         case JString(value) => value
@@ -106,7 +106,8 @@ trait JwtJson4sCommon[H, C] extends JwtJsonCommon[JObject, H, C] {
           if (strings.length == elements.length) strings
           else throw new JwtNonStringException(name)
         case _ => throw new JwtNonStringException(name)
-      }
+      },
+    options.validateX509Parameters
   )
 
   protected def extractStringSetOrString(json: JObject, fieldName: String): Option[Set[String]] =

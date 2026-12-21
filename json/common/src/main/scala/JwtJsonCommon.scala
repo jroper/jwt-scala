@@ -222,13 +222,13 @@ trait JwtJsonCommon[J, H, C] extends JwtCore[H, C] {
   /** Parse a JWK document, keeping a key that is not supported or invalid as an [[UnsupportedJwk]]
     * or an [[InvalidJwk]], and a document that is not a JSON object as an [[InvalidJwk]].
     */
-  protected def parseJwkLenient(json: String): Jwk
+  protected def parseJwkLenient(json: String, options: JwkParseOptions): Jwk
 
   /** Parse a JWK Set document, keeping the keys that are not supported or invalid, see
     * [[parseJwkLenient]]. An entry of the `keys` array that is not a JSON object is an
     * [[InvalidJwk]].
     */
-  protected def parseJwkSetLenient(json: String): JwkSet
+  protected def parseJwkSetLenient(json: String, options: JwkParseOptions): JwkSet
 
   /** Parse a JWK with [[JwkParseOptions.strict]]: a key that is invalid or not supported throws. */
   final def parseJwk(json: String): Jwk = parseJwk(json, JwkParseOptions.strict)
@@ -272,7 +272,7 @@ trait JwtJsonCommon[J, H, C] extends JwtCore[H, C] {
     *   the parse error of the JSON library if the document is not valid JSON
     */
   final def parseJwk(json: String, options: JwkParseOptions): Jwk =
-    checkParsed(parseJwkLenient(json), options)
+    checkParsed(parseJwkLenient(json, options), options)
 
   /** Parse a JWK Set. RFC 7517 section 5 has implementations ignore the keys of a set that use a
     * `kty` that they do not understand, that are missing required members or that have values that
@@ -289,7 +289,7 @@ trait JwtJsonCommon[J, H, C] extends JwtCore[H, C] {
     *   if the document has no `keys` array
     */
   final def parseJwkSet(json: String, options: JwkParseOptions): JwkSet = {
-    val set = parseJwkSetLenient(json)
+    val set = parseJwkSetLenient(json, options)
     set.keys.foreach(checkParsed(_, options))
     set
   }

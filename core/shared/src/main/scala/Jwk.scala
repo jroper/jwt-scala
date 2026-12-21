@@ -47,8 +47,10 @@ import pdi.jwt.exceptions.*
   * metadata. Use `formatJwk` of the JSON modules with [[JwkFormatOptions.withIncludePrivate]] to
   * write the private ones, and the secret of a symmetric key.
   *
-  * The certificate members `x5c`, `x5t`, `x5t#S256` and `x5u` are ignored too: no certificate chain
-  * is read, validated or checked against the key, and they are never written by `toJson`.
+  * The X.509 members `x5u`, `x5c`, `x5t` and `x5t#S256` of an asymmetric key are read, validated
+  * and kept as [[X509Parameters]] only when [[JwkParseOptions.withValidateX509Parameters]] is on,
+  * which it is not by default, and are otherwise ignored. They are public parameters, so `toJson`
+  * writes them.
   *
   * Keys are immutable values. Use the companion factories to construct them, named accessors to
   * inspect them and `withKeyId`, `withUse`, `withAlgorithm` or `withKeyOperations` to update their
@@ -83,6 +85,11 @@ sealed trait Jwk {
   @deprecated("Only asymmetric keys have a public key, use AsymmetricJwk.publicKey", "12.1.0")
   def publicKey: PublicKey
 
+  /** The X.509 members `x5u`, `x5c`, `x5t` and `x5t#S256`, `None` when there are none. Only
+    * asymmetric keys can have them.
+    */
+  def x509Parameters: Option[X509Parameters] = None
+
   /** The SHA-256 thumbprint of this key, see [[JwkThumbprint]].
     *
     * Beware that RFC 7638 has the thumbprint of a symmetric key be the hash of its secret. It gives
@@ -92,8 +99,9 @@ sealed trait Jwk {
   def thumbprint: JwkThumbprint = JwkThumbprint.sha256(this)
 
   /** This key as a JSON object, with its public parameters only: `kty`, then `kid`, `use`, `alg`
-    * and `key_ops` when present, then the parameters of the key type. The private key, if any, is
-    * never written. See `formatJwk` of the JSON modules to write it.
+    * and `key_ops` when present, then the parameters of the key type, then the X.509 members when
+    * present. The private key, if any, is never written. See `formatJwk` of the JSON modules to
+    * write it.
     *
     * As the secret of a symmetric key is not written, nor is its `k` member, which `parseJwk`
     * requires: that key can not be read back from this JSON.
@@ -116,8 +124,10 @@ sealed trait Jwk {
       "alg" -> algorithm.map(JwkValue.Str(_)),
       "key_ops" -> keyOperations.map(ops => JwkValue.Strs(ops.toSeq.sorted))
     ).collect { case (name, Some(value)) => name -> value } ++
-      (keyMembers ++ (if (includePrivate) privateMembers else Nil)).map { case (name, value) =>
-        name -> JwkValue.Str(value)
+      keyMembers.map { case (name, value) => name -> (JwkValue.Str(value): JwkValue) } ++
+      x509Parameters.toSeq.flatMap(_.jsonMembers) ++
+      (if (includePrivate) privateMembers else Nil).map { case (name, value) =>
+        name -> (JwkValue.Str(value): JwkValue)
       }
 
   private[jwt] def keyType: String
@@ -150,6 +160,14 @@ sealed trait AsymmetricJwk extends Jwk {
     *   if the JDK has no key factory for this type of key
     */
   override def publicKey: PublicKey
+
+  /** The X.509 members `x5u`, `x5c`, `x5t` and `x5t#S256`, `None` when there are none. */
+  override def x509Parameters: Option[X509Parameters]
+
+  /** Replace the X.509 members. They are not validated: see
+    * [[JwkParseOptions.withValidateX509Parameters]] for the validation of parsed ones.
+    */
+  def withX509Parameters(x509Parameters: Option[X509Parameters]): AsymmetricJwk
 
   /** The private key of this JWK, `None` when it only holds public parameters.
     *
@@ -389,9 +407,10 @@ object Jwk {
     */
   private[jwt] def fromMembers(
       member: String => Option[String],
-      listMember: String => Option[List[String]]
+      listMember: String => Option[List[String]],
+      validateX509: Boolean
   ): Jwk =
-    try readMembers(member, listMember)
+    try withX509(readMembers(member, listMember), member, listMember, validateX509)
     catch {
       // Whatever of the metadata can be read is kept, so that the key can be told apart
       case e @ (_: JwtNonSupportedAlgorithm | _: JwtNonSupportedCurve) =>
@@ -414,6 +433,28 @@ object Jwk {
           e
         )
     }
+
+  /** Add the X.509 members, validated against the key, when asked to. A symmetric key must not have
+    * any then.
+    */
+  private def withX509(
+      jwk: Jwk,
+      member: String => Option[String],
+      listMember: String => Option[List[String]],
+      validate: Boolean
+  ): Jwk =
+    if (!validate) jwk
+    else
+      jwk match {
+        case asymmetric: AsymmetricJwk =>
+          asymmetric.withX509Parameters(
+            X509Parameters.read(member, listMember, asymmetric.publicKey)
+          )
+        case symmetric: SymmetricJwk =>
+          X509Parameters.requireAbsent(member, listMember)
+          symmetric
+        case other => other
+      }
 
   private def lenient[A](read: => Option[A]): Option[A] =
     try read
@@ -463,7 +504,8 @@ object Jwk {
           curve,
           x,
           OkpJwk.readPublicKey(curve, x),
-          d.map(OkpJwk.readPrivateKey(curve, _))
+          d.map(OkpJwk.readPrivateKey(curve, _)),
+          None
         )
       case "AKP" =>
         val akpAlgorithm = AkpJwk.algorithmOf(requiredMember(member, "alg"))
@@ -479,7 +521,8 @@ object Jwk {
           keyOperations,
           akpAlgorithm,
           pub,
-          AkpJwk.readKeys(akpAlgorithm, pub, priv)
+          AkpJwk.readKeys(akpAlgorithm, pub, priv),
+          None
         )
       case other => throw new JwtNonSupportedAlgorithm(other)
     }
@@ -530,7 +573,15 @@ object RsaJwk {
       exponent: BigInteger,
       keyOperations: Option[Set[String]] = None
   ): RsaJwk =
-    new RsaJwk(keyId, use, algorithm, JwtUtils.rsaPublicKey(modulus, exponent), keyOperations, None)
+    new RsaJwk(
+      keyId,
+      use,
+      algorithm,
+      JwtUtils.rsaPublicKey(modulus, exponent),
+      keyOperations,
+      None,
+      None
+    )
 
   /** Build a key from its JDK keys, checking that they are a pair.
     *
@@ -543,10 +594,11 @@ object RsaJwk {
       algorithm: Option[String],
       publicKey: RSAPublicKey,
       keyOperations: Option[Set[String]],
-      privateKey: Option[RSAPrivateKey]
+      privateKey: Option[RSAPrivateKey],
+      x509Parameters: Option[X509Parameters]
   ): RsaJwk = {
     privateKey.foreach(Jwk.requireKeyPair("SHA256withRSA", publicKey, _))
-    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
   }
 
   /** Build a key from its `n` and `e` members and, for a private key, its `d` member along with
@@ -590,7 +642,7 @@ object RsaJwk {
             )
         Some(KeyFactory.getInstance(JwtUtils.RSA).generatePrivate(spec).asInstanceOf[RSAPrivateKey])
       }
-    apply(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    apply(keyId, use, algorithm, publicKey, keyOperations, privateKey, None)
   }
 }
 
@@ -601,7 +653,8 @@ final class RsaJwk private (
     val algorithm: Option[String],
     val publicKey: RSAPublicKey,
     val keyOperations: Option[Set[String]],
-    val privateKey: Option[RSAPrivateKey]
+    val privateKey: Option[RSAPrivateKey],
+    override val x509Parameters: Option[X509Parameters]
 ) extends AsymmetricJwk {
 
   def modulus: BigInteger = publicKey.getModulus
@@ -609,16 +662,19 @@ final class RsaJwk private (
   def exponent: BigInteger = publicKey.getPublicExponent
 
   def withKeyId(keyId: Option[String]): RsaJwk =
-    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   def withUse(use: Option[JwkUse]): RsaJwk =
-    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   def withAlgorithm(algorithm: Option[String]): RsaJwk =
-    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   def withKeyOperations(keyOperations: Option[Set[String]]): RsaJwk =
-    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
+
+  def withX509Parameters(x509Parameters: Option[X509Parameters]): RsaJwk =
+    new RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   /** Replace the private key.
     *
@@ -626,23 +682,25 @@ final class RsaJwk private (
     *   if the private key is not the one of the public key of this JWK
     */
   def withPrivateKey(privateKey: Option[RSAPrivateKey]): RsaJwk =
-    RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    RsaJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   override def equals(other: Any): Boolean = other match {
     case that: RsaJwk =>
       keyId == that.keyId && use == that.use && algorithm == that.algorithm &&
       modulus == that.modulus && exponent == that.exponent && keyOperations == that.keyOperations &&
-      privateKey == that.privateKey
+      privateKey == that.privateKey && x509Parameters == that.x509Parameters
     case _ => false
   }
 
   override def hashCode(): Int =
-    (keyId, use, algorithm, modulus, exponent, keyOperations, privateKey).hashCode()
+    (keyId, use, algorithm, modulus, exponent, keyOperations, privateKey, x509Parameters).hashCode()
 
   private def privateSuffix: String = privateKey.fold("")(_ => ",<private>")
 
+  private def x509Suffix: String = x509Parameters.fold("")(x => s",$x")
+
   override def toString: String =
-    s"RsaJwk($keyId,$use,$algorithm,$modulus,$exponent,$keyOperations$privateSuffix)"
+    s"RsaJwk($keyId,$use,$algorithm,$modulus,$exponent,$keyOperations$x509Suffix$privateSuffix)"
 
   /** The `n` member: the modulus as unsigned big-endian base64url. */
   def n: String = JwtUtils.encodeUInt(modulus)
@@ -691,6 +749,7 @@ object EcJwk {
       algorithm,
       ecPublicKey(curve, xCoordinate, yCoordinate),
       keyOperations,
+      None,
       None
     )
   }
@@ -706,10 +765,11 @@ object EcJwk {
       algorithm: Option[String],
       publicKey: ECPublicKey,
       keyOperations: Option[Set[String]],
-      privateKey: Option[ECPrivateKey]
+      privateKey: Option[ECPrivateKey],
+      x509Parameters: Option[X509Parameters]
   ): EcJwk = {
     privateKey.foreach(Jwk.requireKeyPair("SHA256withECDSA", publicKey, _))
-    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
   }
 
   /** Build a key from its `crv`, `x`, `y` and, when present, `d` members. */
@@ -735,7 +795,7 @@ object EcJwk {
         .generatePrivate(new ECPrivateKeySpec(s, curve.parameterSpec))
         .asInstanceOf[ECPrivateKey]
     }
-    apply(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    apply(keyId, use, algorithm, publicKey, keyOperations, privateKey, None)
   }
 
   private def ecPublicKey(
@@ -778,7 +838,8 @@ final class EcJwk private (
     val algorithm: Option[String],
     val publicKey: ECPublicKey,
     val keyOperations: Option[Set[String]],
-    val privateKey: Option[ECPrivateKey]
+    val privateKey: Option[ECPrivateKey],
+    override val x509Parameters: Option[X509Parameters]
 ) extends AsymmetricJwk {
 
   def curve: EcCurve = EcCurve
@@ -790,16 +851,19 @@ final class EcJwk private (
   def yCoordinate: BigInteger = publicKey.getW.getAffineY
 
   def withKeyId(keyId: Option[String]): EcJwk =
-    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   def withUse(use: Option[JwkUse]): EcJwk =
-    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   def withAlgorithm(algorithm: Option[String]): EcJwk =
-    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   def withKeyOperations(keyOperations: Option[Set[String]]): EcJwk =
-    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
+
+  def withX509Parameters(x509Parameters: Option[X509Parameters]): EcJwk =
+    new EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   /** Replace the private key.
     *
@@ -807,23 +871,36 @@ final class EcJwk private (
     *   if the private key is not the one of the public key of this JWK
     */
   def withPrivateKey(privateKey: Option[ECPrivateKey]): EcJwk =
-    EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey)
+    EcJwk(keyId, use, algorithm, publicKey, keyOperations, privateKey, x509Parameters)
 
   override def equals(other: Any): Boolean = other match {
     case that: EcJwk =>
       keyId == that.keyId && use == that.use && algorithm == that.algorithm &&
       curve == that.curve && xCoordinate == that.xCoordinate && yCoordinate == that.yCoordinate &&
-      keyOperations == that.keyOperations && privateKey == that.privateKey
+      keyOperations == that.keyOperations && privateKey == that.privateKey &&
+      x509Parameters == that.x509Parameters
     case _ => false
   }
 
   override def hashCode(): Int =
-    (keyId, use, algorithm, curve, xCoordinate, yCoordinate, keyOperations, privateKey).hashCode()
+    (
+      keyId,
+      use,
+      algorithm,
+      curve,
+      xCoordinate,
+      yCoordinate,
+      keyOperations,
+      privateKey,
+      x509Parameters
+    ).hashCode()
 
   private def privateSuffix: String = privateKey.fold("")(_ => ",<private>")
 
+  private def x509Suffix: String = x509Parameters.fold("")(x => s",$x")
+
   override def toString: String =
-    s"EcJwk($keyId,$use,$algorithm,$curve,$xCoordinate,$yCoordinate,$keyOperations$privateSuffix)"
+    s"EcJwk($keyId,$use,$algorithm,$curve,$xCoordinate,$yCoordinate,$keyOperations$x509Suffix$privateSuffix)"
 
   /** The `x` member: the coordinate as base64url of exactly `curve.coordinateLength` bytes. */
   def x: String = JwtUtils.encodeFixed(xCoordinate, curve.coordinateLength)
@@ -864,7 +941,17 @@ object OkpJwk {
       keyOperations: Option[Set[String]] = None
   ): OkpJwk = {
     JwtUtils.requireDecodedLength("x", x, curve.keyLength)
-    new OkpJwk(keyId, use, algorithm, curve, x, keyOperations, readPublicKey(curve, x), None)
+    new OkpJwk(
+      keyId,
+      use,
+      algorithm,
+      curve,
+      x,
+      keyOperations,
+      readPublicKey(curve, x),
+      None,
+      None
+    )
   }
 
   /** Build a key from its curve, its `x` member and the JDK keys. The private key, if any, is
@@ -883,10 +970,21 @@ object OkpJwk {
       curve: OkpCurve,
       x: String,
       publicKey: PublicKey,
-      privateKey: Option[PrivateKey]
+      privateKey: Option[PrivateKey],
+      x509Parameters: Option[X509Parameters]
   ): OkpJwk = {
     privateKey.foreach(requirePrivateKey(curve, publicKey, _))
-    new OkpJwk(keyId, use, algorithm, curve, x, keyOperations, publicKey, privateKey)
+    new OkpJwk(
+      keyId,
+      use,
+      algorithm,
+      curve,
+      x,
+      keyOperations,
+      publicKey,
+      privateKey,
+      x509Parameters
+    )
   }
 
   /** Make the JDK public key from the `x` member as unpadded base64url. */
@@ -940,20 +1038,74 @@ final class OkpJwk private (
     val x: String,
     val keyOperations: Option[Set[String]],
     val publicKey: PublicKey,
-    val privateKey: Option[PrivateKey]
+    val privateKey: Option[PrivateKey],
+    override val x509Parameters: Option[X509Parameters]
 ) extends AsymmetricJwk {
 
   def withKeyId(keyId: Option[String]): OkpJwk =
-    new OkpJwk(keyId, use, algorithm, curve, x, keyOperations, publicKey, privateKey)
+    new OkpJwk(
+      keyId,
+      use,
+      algorithm,
+      curve,
+      x,
+      keyOperations,
+      publicKey,
+      privateKey,
+      x509Parameters
+    )
 
   def withUse(use: Option[JwkUse]): OkpJwk =
-    new OkpJwk(keyId, use, algorithm, curve, x, keyOperations, publicKey, privateKey)
+    new OkpJwk(
+      keyId,
+      use,
+      algorithm,
+      curve,
+      x,
+      keyOperations,
+      publicKey,
+      privateKey,
+      x509Parameters
+    )
 
   def withAlgorithm(algorithm: Option[String]): OkpJwk =
-    new OkpJwk(keyId, use, algorithm, curve, x, keyOperations, publicKey, privateKey)
+    new OkpJwk(
+      keyId,
+      use,
+      algorithm,
+      curve,
+      x,
+      keyOperations,
+      publicKey,
+      privateKey,
+      x509Parameters
+    )
 
   def withKeyOperations(keyOperations: Option[Set[String]]): OkpJwk =
-    new OkpJwk(keyId, use, algorithm, curve, x, keyOperations, publicKey, privateKey)
+    new OkpJwk(
+      keyId,
+      use,
+      algorithm,
+      curve,
+      x,
+      keyOperations,
+      publicKey,
+      privateKey,
+      x509Parameters
+    )
+
+  def withX509Parameters(x509Parameters: Option[X509Parameters]): OkpJwk =
+    new OkpJwk(
+      keyId,
+      use,
+      algorithm,
+      curve,
+      x,
+      keyOperations,
+      publicKey,
+      privateKey,
+      x509Parameters
+    )
 
   /** Replace the private key.
     *
@@ -961,24 +1113,35 @@ final class OkpJwk private (
     *   if the private key is not a private key of the curve, or the one of the public key
     */
   def withPrivateKey(privateKey: Option[PrivateKey]): OkpJwk =
-    OkpJwk.fromMembers(keyId, use, algorithm, keyOperations, curve, x, publicKey, privateKey)
+    OkpJwk.fromMembers(
+      keyId,
+      use,
+      algorithm,
+      keyOperations,
+      curve,
+      x,
+      publicKey,
+      privateKey,
+      x509Parameters
+    )
 
   override def equals(other: Any): Boolean = other match {
     case that: OkpJwk =>
       keyId == that.keyId && use == that.use && algorithm == that.algorithm &&
       curve == that.curve && x == that.x && keyOperations == that.keyOperations &&
-      rawPrivate == that.rawPrivate
+      rawPrivate == that.rawPrivate && x509Parameters == that.x509Parameters
     case _ => false
   }
 
   override def hashCode(): Int =
-    (keyId, use, algorithm, curve, x, keyOperations, rawPrivate).hashCode()
+    (keyId, use, algorithm, curve, x, keyOperations, rawPrivate, x509Parameters).hashCode()
 
   private def rawPrivate: Option[String] =
     privateKey.map(OkpJwk.rawPrivateKey(curve, _))
 
   override def toString: String =
-    s"OkpJwk($keyId,$use,$algorithm,$curve,$x,$keyOperations${rawPrivate.fold("")(_ => ",<private>")})"
+    s"OkpJwk($keyId,$use,$algorithm,$curve,$x,$keyOperations${x509Parameters.fold("")(p => s",$p")}${rawPrivate
+        .fold("")(_ => ",<private>")})"
 
   /** The raw public key. A fresh array is returned on every call. */
   def keyBytes: Array[Byte] = JwtBase64.decode(x)
@@ -1025,7 +1188,8 @@ object AkpJwk {
       signatureAlgorithm,
       pub,
       keyOperations,
-      readKeys(signatureAlgorithm, pub, None)
+      readKeys(signatureAlgorithm, pub, None),
+      None
     )
   }
 
@@ -1051,7 +1215,8 @@ object AkpJwk {
       keyOperations: Option[Set[String]],
       signatureAlgorithm: JwtMLDSAAlgorithm,
       pub: String,
-      keys: Try[(PublicKey, Option[PrivateKey])]
+      keys: Try[(PublicKey, Option[PrivateKey])],
+      x509Parameters: Option[X509Parameters]
   ): AkpJwk = {
     keys match {
       case Success((publicKey, Some(privateKey))) =>
@@ -1059,7 +1224,7 @@ object AkpJwk {
         Jwk.requireKeyPair(signatureAlgorithm.fullName, publicKey, privateKey)
       case _ => ()
     }
-    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys)
+    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys, x509Parameters)
   }
 
   /** Make the JDK keys from the `pub` and, if given, `priv` members as unpadded base64url. */
@@ -1125,20 +1290,24 @@ final class AkpJwk private (
     val signatureAlgorithm: JwtMLDSAAlgorithm,
     val pub: String,
     val keyOperations: Option[Set[String]],
-    keys: Try[(PublicKey, Option[PrivateKey])]
+    keys: Try[(PublicKey, Option[PrivateKey])],
+    override val x509Parameters: Option[X509Parameters]
 ) extends AsymmetricJwk {
 
   /** The `alg` member. */
   def algorithm: Option[String] = Some(signatureAlgorithm.name)
 
   def withKeyId(keyId: Option[String]): AkpJwk =
-    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys)
+    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys, x509Parameters)
 
   def withUse(use: Option[JwkUse]): AkpJwk =
-    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys)
+    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys, x509Parameters)
 
   def withKeyOperations(keyOperations: Option[Set[String]]): AkpJwk =
-    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys)
+    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys, x509Parameters)
+
+  def withX509Parameters(x509Parameters: Option[X509Parameters]): AkpJwk =
+    new AkpJwk(keyId, use, signatureAlgorithm, pub, keyOperations, keys, x509Parameters)
 
   /** Replace the private key. If the JDK keys of this JWK could not be made, see the class
     * documentation, the private key is not validated and is ignored.
@@ -1154,7 +1323,8 @@ final class AkpJwk private (
         keyOperations,
         signatureAlgorithm,
         pub,
-        Success((publicKey, privateKey))
+        Success((publicKey, privateKey)),
+        x509Parameters
       )
     case _ => this
   }
@@ -1162,20 +1332,21 @@ final class AkpJwk private (
   override def equals(other: Any): Boolean = other match {
     case that: AkpJwk =>
       keyId == that.keyId && use == that.use && signatureAlgorithm == that.signatureAlgorithm &&
-      pub == that.pub && keyOperations == that.keyOperations && rawPrivate == that.rawPrivate
+      pub == that.pub && keyOperations == that.keyOperations && rawPrivate == that.rawPrivate &&
+      x509Parameters == that.x509Parameters
     case _ => false
   }
 
   override def hashCode(): Int =
-    (keyId, use, signatureAlgorithm, pub, keyOperations, rawPrivate).hashCode()
+    (keyId, use, signatureAlgorithm, pub, keyOperations, rawPrivate, x509Parameters).hashCode()
 
   private def rawPrivate: Option[String] =
     keys.toOption.flatMap(_._2).map(AkpJwk.rawPrivateKey(signatureAlgorithm, _))
 
   override def toString: String =
-    s"AkpJwk($keyId,$use,${signatureAlgorithm.name},$pub,$keyOperations${rawPrivate.fold("")(_ =>
-        ",<private>"
-      )})"
+    s"AkpJwk($keyId,$use,${signatureAlgorithm.name},$pub,$keyOperations${x509Parameters.fold("")(
+        p => s",$p"
+      )}${rawPrivate.fold("")(_ => ",<private>")})"
 
   /** The raw public key. A fresh array is returned on every call. */
   def keyBytes: Array[Byte] = JwtBase64.decode(pub)

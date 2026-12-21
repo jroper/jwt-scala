@@ -241,10 +241,10 @@ lazy val jsonCommon = crossProject(JSPlatform, JVMPlatform, NativePlatform)
       ),
       // Deliberately abstract: every JSON backend must read JWKs, keeping the keys it can not use
       ProblemFilters.exclude[ReversedMissingMethodProblem](
-        "pdi.jwt.JwtJsonCommon.parseJwkLenient(java.lang.String)pdi.jwt.Jwk"
+        "pdi.jwt.JwtJsonCommon.parseJwkLenient(java.lang.String,pdi.jwt.JwkParseOptions)pdi.jwt.Jwk"
       ),
       ProblemFilters.exclude[ReversedMissingMethodProblem](
-        "pdi.jwt.JwtJsonCommon.parseJwkSetLenient(java.lang.String)pdi.jwt.JwkSet"
+        "pdi.jwt.JwtJsonCommon.parseJwkSetLenient(java.lang.String,pdi.jwt.JwkParseOptions)pdi.jwt.JwkSet"
       )
     )
   )

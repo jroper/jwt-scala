@@ -20,14 +20,15 @@ trait JwtCirceParser[H, C] extends JwtJsonCommon[Json, H, C] {
     .filterNot(_ == "none")
     .map(JwtAlgorithm.fromString)
 
-  protected def parseJwkLenient(json: String): Jwk = readJwk(parse(json))
+  protected def parseJwkLenient(json: String, options: JwkParseOptions): Jwk =
+    readJwk(parse(json), options)
 
-  protected def parseJwkSetLenient(json: String): JwkSet = {
+  protected def parseJwkSetLenient(json: String, options: JwkParseOptions): JwkSet = {
     val keys = parse(json).asObject
       .flatMap(_("keys"))
       .flatMap(_.asArray)
       .getOrElse(throw new JwtValidationException("A JWK Set must have a [keys] array."))
-    JwtJsonCommon.readJwkSetKeys(keys)(readJwk)
+    JwtJsonCommon.readJwkSetKeys(keys)(readJwk(_, options))
   }
 
   private def jwkJson(jwk: Jwk, options: JwkFormatOptions): Json = Json.obj(
@@ -46,9 +47,10 @@ trait JwtCirceParser[H, C] extends JwtJsonCommon[Json, H, C] {
   def formatJwkSet(keys: JwkSet, options: JwkFormatOptions): String =
     render(Json.obj("keys" -> Json.arr(keys.keys.map(jwkJson(_, options))*)), options)
 
-  private def readJwk(json: Json): Jwk = json.asObject.fold(Jwk.notAnObject)(readJwkObject)
+  private def readJwk(json: Json, options: JwkParseOptions): Jwk =
+    json.asObject.fold(Jwk.notAnObject)(readJwkObject(_, options))
 
-  private def readJwkObject(json: JsonObject): Jwk = Jwk.fromMembers(
+  private def readJwkObject(json: JsonObject, options: JwkParseOptions): Jwk = Jwk.fromMembers(
     name => json(name).map(_.asString.getOrElse(throw new JwtNonStringException(name))),
     name =>
       json(name).map { value =>
@@ -56,7 +58,8 @@ trait JwtCirceParser[H, C] extends JwtJsonCommon[Json, H, C] {
           .map(array => array.flatMap(_.asString).toList -> array.length)
           .collect { case (strings, length) if strings.length == length => strings }
           .getOrElse(throw new JwtNonStringException(name))
-      }
+      },
+    options.validateX509Parameters
   )
 }
 
